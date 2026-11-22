@@ -7,6 +7,7 @@ trendbar decoding, schema adherence, and 50/50 volume split calculation.
 
 import os
 import struct
+import tempfile
 import unittest
 from datetime import (
     datetime,
@@ -21,6 +22,8 @@ from ctrader_open_api.messages.OpenApiCommonMessages_pb2 import ProtoMessage
 from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAAccountAuthRes,
     ProtoOAApplicationAuthRes,
+    ProtoOAErrorRes,
+    ProtoOAGetTickDataReq,
     ProtoOAGetTickDataRes,
     ProtoOAGetTrendbarsRes,
     ProtoOASymbolsListRes,
@@ -42,6 +45,26 @@ def make_mock_packet(msg) -> bytes:
     serialized = proto_msg.SerializeToString()
     length_header = struct.pack(">I", len(serialized))
     return length_header + serialized
+
+
+def parse_sent_tick_requests(raw_bytes: bytes):
+    """Extract all ProtoOAGetTickDataReq messages from framed wire bytes."""
+    tick_req_type = ProtoOAGetTickDataReq().payloadType
+    reqs = []
+    idx = 0
+    total = len(raw_bytes)
+    while idx + 4 <= total:
+        length = struct.unpack(">I", raw_bytes[idx:idx + 4])[0]
+        idx += 4
+        payload = raw_bytes[idx:idx + length]
+        idx += length
+        proto_msg = ProtoMessage()
+        proto_msg.ParseFromString(payload)
+        if proto_msg.payloadType == tick_req_type:
+            req = ProtoOAGetTickDataReq()
+            req.ParseFromString(proto_msg.payload)
+            reqs.append(req)
+    return reqs
 
 
 class MockSSLSocket:
@@ -100,6 +123,9 @@ class TestCTraderConnector(unittest.TestCase):
         s1 = sym_res.symbol.add()
         s1.symbolId = 42
         s1.symbolName = "EURUSD"
+        s2 = sym_res.symbol.add()
+        s2.symbolId = 43
+        s2.symbolName = "USDJPY"
 
         self.mock_ssl_sock.recv_queue.extend([
             make_mock_packet(app_res),
@@ -113,6 +139,7 @@ class TestCTraderConnector(unittest.TestCase):
             access_token="test-access-token",
             broker_account_id="123456",
             data_path=Path.home() / ".test_database",
+            tick_request_min_interval_sec=0.0,
         )
         self.connector.connect()
 
@@ -244,25 +271,27 @@ class TestCTraderConnector(unittest.TestCase):
         self.assertAlmostEqual(df["bid_volume"][0], 1000.0)
 
     def test_get_tick_data(self):
+        # True cTrader wire format: ticks[0] is absolute newest tick,
+        # ticks[1:] have negative ms deltas and signed price deltas.
         bid_res = ProtoOAGetTickDataRes()
         bid_res.ctidTraderAccountId = 123456
         bid_res.hasMore = False
         t_b1 = bid_res.tickData.add()
-        t_b1.timestamp = 1717000000000
-        t_b1.tick = 108120
+        t_b1.timestamp = 1717000000000  # 2024-05-29 16:26:40.000 UTC
+        t_b1.tick = 108120              # 1.08120
         t_b2 = bid_res.tickData.add()
-        t_b2.timestamp = 5000
-        t_b2.tick = 108110
+        t_b2.timestamp = -5000          # 5s earlier: 16:26:35.000 UTC
+        t_b2.tick = -10                 # 108120 - 10 = 108110 -> 1.08110
 
         ask_res = ProtoOAGetTickDataRes()
         ask_res.ctidTraderAccountId = 123456
         ask_res.hasMore = False
         t_a1 = ask_res.tickData.add()
-        t_a1.timestamp = 1717000000000
-        t_a1.tick = 108140
+        t_a1.timestamp = 1717000000000  # 2024-05-29 16:26:40.000 UTC
+        t_a1.tick = 108140              # 1.08140
         t_a2 = ask_res.tickData.add()
-        t_a2.timestamp = 3000
-        t_a2.tick = 108130
+        t_a2.timestamp = -5000          # 5s earlier: 16:26:35.000 UTC
+        t_a2.tick = -10                 # 108140 - 10 = 108130 -> 1.08130
 
         self.mock_ssl_sock.recv_queue.extend([
             make_mock_packet(bid_res),
@@ -283,10 +312,395 @@ class TestCTraderConnector(unittest.TestCase):
             self.assertEqual(df.schema[col], dtype)
 
         self.assertEqual(df.height, 2)
-        self.assertAlmostEqual(df["bid"][0], 1.0811)
-        self.assertAlmostEqual(df["ask"][0], 1.0813)
-        self.assertAlmostEqual(df["bid"][1], 1.0812)
-        self.assertAlmostEqual(df["ask"][1], 1.0814)
+        self.assertEqual(df["timestamp"][0], datetime(2024, 5, 29, 16, 26, 35))
+        self.assertEqual(df["timestamp"][1], datetime(2024, 5, 29, 16, 26, 40))
+        self.assertAlmostEqual(df["bid"][0], 1.08110, places=5)
+        self.assertAlmostEqual(df["ask"][0], 1.08130, places=5)
+        self.assertAlmostEqual(df["vwmp"][0], 1.08120, places=5)
+        self.assertAlmostEqual(df["bid"][1], 1.08120, places=5)
+        self.assertAlmostEqual(df["ask"][1], 1.08140, places=5)
+        self.assertAlmostEqual(df["vwmp"][1], 1.08130, places=5)
+        self.assertAlmostEqual(df["ask_volume"][0], 0.0, places=5)
+        self.assertAlmostEqual(df["bid_volume"][0], 0.0, places=5)
+
+    def test_get_tick_data_multipage_pagination_and_jpy_scaling(self):
+        """
+        Verify hasMore=True pagination walks backwards on negative deltas
+        and JPY ticks divide by 100000.0 with 3-digit precision.
+        """
+        t_base = int(
+            datetime(2024, 5, 29, 12, 10, 0, tzinfo=timezone.utc).timestamp() * 1000
+        )
+
+        # BID page 1 (newest) -> hasMore=True
+        bid_p1 = ProtoOAGetTickDataRes()
+        bid_p1.ctidTraderAccountId = 123456
+        bid_p1.hasMore = True
+        b1 = bid_p1.tickData.add()
+        b1.timestamp = t_base
+        b1.tick = 15234500  # 152.345
+        b2 = bid_p1.tickData.add()
+        b2.timestamp = -60_000
+        b2.tick = -200  # 152.343
+
+        # BID page 2 (older) -> hasMore=False
+        bid_p2 = ProtoOAGetTickDataRes()
+        bid_p2.ctidTraderAccountId = 123456
+        bid_p2.hasMore = False
+        b3 = bid_p2.tickData.add()
+        b3.timestamp = t_base - 120_000
+        b3.tick = 15234000  # 152.340
+
+        # ASK single page
+        ask_p1 = ProtoOAGetTickDataRes()
+        ask_p1.ctidTraderAccountId = 123456
+        ask_p1.hasMore = False
+        a1 = ask_p1.tickData.add()
+        a1.timestamp = t_base
+        a1.tick = 15235500  # 152.355
+        a2 = ask_p1.tickData.add()
+        a2.timestamp = -120_000
+        a2.tick = -500  # 152.350
+
+        self.mock_ssl_sock.recv_queue.extend([
+            make_mock_packet(bid_p1),
+            make_mock_packet(bid_p2),
+            make_mock_packet(ask_p1),
+        ])
+
+        df = self.connector.get_data(
+            symbol="USDJPY",
+            timeframe="TICK",
+            start_date="2024-05-29 12:00:00",
+            end_date="2024-05-29 12:15:00",
+        ).collect()
+
+        self.assertEqual(df.height, 3)
+        self.assertEqual(df["timestamp"][0], datetime(2024, 5, 29, 12, 8, 0))
+        self.assertEqual(df["timestamp"][1], datetime(2024, 5, 29, 12, 9, 0))
+        self.assertEqual(df["timestamp"][2], datetime(2024, 5, 29, 12, 10, 0))
+        self.assertAlmostEqual(df["bid"][0], 152.340, places=3)
+        self.assertAlmostEqual(df["ask"][0], 152.350, places=3)
+        self.assertAlmostEqual(df["bid"][1], 152.343, places=3)
+        self.assertAlmostEqual(df["ask"][1], 152.350, places=3)
+        self.assertAlmostEqual(df["bid"][2], 152.345, places=3)
+        self.assertAlmostEqual(df["ask"][2], 152.355, places=3)
+        self.assertEqual(self.mock_ssl_sock.recv_queue, [])
+
+    def test_raw_tick_fetch_mode_reframes_mid_ohlc_and_real_quotes(self):
+        """
+        When ctrader_raw_tick_fetch_mode=True, non-tick timeframes fetch raw
+        BID/ASK ticks and reframe into MID-OHLC bars with real ask/bid quotes
+        and zero volume.
+        """
+        self.connector.ctrader_raw_tick_fetch_mode = True
+        self.assertTrue(self.connector.ctrader_raw_tick_fetch_mode)
+
+        t_bar_start = int(
+            datetime(2024, 5, 29, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000
+        )
+
+        # 3 ticks inside the 10:00-10:05 5m bar:
+        # 10:00:10 -> bid=1.08000, ask=1.08020, mid=1.08010 (open & low)
+        # 10:02:00 -> bid=1.08050, ask=1.08070, mid=1.08060 (high)
+        # 10:04:50 -> bid=1.08020, ask=1.08030, mid=1.08025 (close, real spread 1.0 pip)
+        bid_res = ProtoOAGetTickDataRes()
+        bid_res.ctidTraderAccountId = 123456
+        bid_res.hasMore = False
+        b0 = bid_res.tickData.add()
+        b0.timestamp = t_bar_start + 290_000  # 10:04:50
+        b0.tick = 108020
+        b1 = bid_res.tickData.add()
+        b1.timestamp = -170_000               # 10:02:00
+        b1.tick = 30                          # 108050
+        b2 = bid_res.tickData.add()
+        b2.timestamp = -110_000               # 10:00:10
+        b2.tick = -50                         # 108000
+
+        ask_res = ProtoOAGetTickDataRes()
+        ask_res.ctidTraderAccountId = 123456
+        ask_res.hasMore = False
+        a0 = ask_res.tickData.add()
+        a0.timestamp = t_bar_start + 290_000  # 10:04:50
+        a0.tick = 108030
+        a1 = ask_res.tickData.add()
+        a1.timestamp = -170_000               # 10:02:00
+        a1.tick = 40                          # 108070
+        a2 = ask_res.tickData.add()
+        a2.timestamp = -110_000               # 10:00:10
+        a2.tick = -50                         # 108020
+
+        self.mock_ssl_sock.recv_queue.extend([
+            make_mock_packet(bid_res),
+            make_mock_packet(ask_res),
+        ])
+
+        lf = self.connector.get_data(
+            symbol="EURUSD",
+            timeframe="5m",
+            start_date="2024-05-29 10:00:00",
+            end_date="2024-05-29 10:05:00",
+        )
+        self.assertIsInstance(lf, pl.LazyFrame)
+        df = lf.collect()
+
+        for col, dtype in POLARS_DTYPE_DICT.TIME_TF_DTYPE.items():
+            self.assertIn(col, df.columns)
+            self.assertEqual(df.schema[col], dtype)
+
+        self.assertEqual(df.height, 1)
+        self.assertEqual(df["timestamp"][0], datetime(2024, 5, 29, 10, 0, 0))
+        self.assertAlmostEqual(df["open"][0], 1.08010, places=5)
+        self.assertAlmostEqual(df["high"][0], 1.08060, places=5)
+        self.assertAlmostEqual(df["low"][0], 1.08010, places=5)
+        self.assertAlmostEqual(df["close"][0], 1.08025, places=5)
+        self.assertAlmostEqual(df["ask"][0], 1.08030, places=5)
+        self.assertAlmostEqual(df["bid"][0], 1.08020, places=5)
+        self.assertAlmostEqual(df["vwmp"][0], 1.08025, places=5)
+        self.assertAlmostEqual(df["ask_volume"][0], 0.0, places=5)
+        self.assertAlmostEqual(df["bid_volume"][0], 0.0, places=5)
+
+    def test_raw_tick_fetch_mode_yaml_config_loading(self):
+        """
+        Verify CTRADER_RAW_TICK_FETCH_MODE loads cleanly from YAML config
+        and defaults to False when omitted.
+        """
+        self.assertFalse(self.connector.ctrader_raw_tick_fetch_mode)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yaml_true = Path(tmpdir) / "raw_true.yaml"
+            yaml_true.write_text(
+                "CTRADER_RAW_TICK_FETCH_MODE: true\n",
+                encoding="utf-8",
+            )
+            conn_true = CTraderConnector(
+                config=str(yaml_true),
+                client_id="test-client-id",
+                client_secret="test-client-secret",
+                access_token="test-access-token",
+                broker_account_id="123456",
+                data_path=Path(tmpdir),
+            )
+            self.assertTrue(conn_true.ctrader_raw_tick_fetch_mode)
+
+            yaml_false = Path(tmpdir) / "raw_false.yaml"
+            yaml_false.write_text(
+                "CTRADER_RAW_TICK_FETCH_MODE: false\n",
+                encoding="utf-8",
+            )
+            conn_false = CTraderConnector(
+                config=str(yaml_false),
+                client_id="test-client-id",
+                client_secret="test-client-secret",
+                access_token="test-access-token",
+                broker_account_id="123456",
+                data_path=Path(tmpdir),
+            )
+            self.assertFalse(conn_false.ctrader_raw_tick_fetch_mode)
+
+    def test_tick_cache_incremental_tail_fetch(self):
+        """
+        Verify rolling tick cache serves overlapping windows without refetching
+        history and only queries the incremental tail on subsequent polls.
+        """
+        self.connector.ctrader_raw_tick_fetch_mode = True
+        self.connector.clear_tick_cache()
+
+        t_1000 = int(
+            datetime(2024, 5, 29, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        t_1005 = int(
+            datetime(2024, 5, 29, 10, 5, 0, tzinfo=timezone.utc).timestamp() * 1000
+        )
+
+        # Call 1: [10:00, 10:05] -> 1 bar at 10:00
+        bid_1 = ProtoOAGetTickDataRes()
+        bid_1.ctidTraderAccountId = 123456
+        bid_1.hasMore = False
+        b = bid_1.tickData.add()
+        b.timestamp = t_1000 + 30_000
+        b.tick = 108000
+
+        ask_1 = ProtoOAGetTickDataRes()
+        ask_1.ctidTraderAccountId = 123456
+        ask_1.hasMore = False
+        a = ask_1.tickData.add()
+        a.timestamp = t_1000 + 30_000
+        a.tick = 108020
+
+        # Call 2: [10:00, 10:10] -> should only request tail [10:04:59, 10:10:00]
+        bid_2 = ProtoOAGetTickDataRes()
+        bid_2.ctidTraderAccountId = 123456
+        bid_2.hasMore = False
+        b2 = bid_2.tickData.add()
+        b2.timestamp = t_1005 + 30_000
+        b2.tick = 108100
+
+        ask_2 = ProtoOAGetTickDataRes()
+        ask_2.ctidTraderAccountId = 123456
+        ask_2.hasMore = False
+        a2 = ask_2.tickData.add()
+        a2.timestamp = t_1005 + 30_000
+        a2.tick = 108120
+
+        self.mock_ssl_sock.recv_queue.extend([
+            make_mock_packet(bid_1),
+            make_mock_packet(ask_1),
+            make_mock_packet(bid_2),
+            make_mock_packet(ask_2),
+        ])
+
+        self.mock_ssl_sock.sent_data = b""
+        df1 = self.connector.get_data(
+            symbol="EURUSD",
+            timeframe="5m",
+            start_date="2024-05-29 10:00:00",
+            end_date="2024-05-29 10:05:00",
+        ).collect()
+        self.assertEqual(df1.height, 1)
+
+        # Call 1b: exact cache hit should send 0 additional requests
+        self.mock_ssl_sock.sent_data = b""
+        df1_cached = self.connector.get_data(
+            symbol="EURUSD",
+            timeframe="5m",
+            start_date="2024-05-29 10:00:00",
+            end_date="2024-05-29 10:05:00",
+        ).collect()
+        self.assertEqual(df1_cached.height, 1)
+        self.assertEqual(parse_sent_tick_requests(self.mock_ssl_sock.sent_data), [])
+
+        # Call 2: extended tail should only request from 10:04:59 (1s overlap)
+        self.mock_ssl_sock.sent_data = b""
+        df2 = self.connector.get_data(
+            symbol="EURUSD",
+            timeframe="5m",
+            start_date="2024-05-29 10:00:00",
+            end_date="2024-05-29 10:10:00",
+        ).collect()
+        self.assertEqual(df2.height, 2)
+        self.assertEqual(df2["timestamp"][0], datetime(2024, 5, 29, 10, 0, 0))
+        self.assertEqual(df2["timestamp"][1], datetime(2024, 5, 29, 10, 5, 0))
+
+        tail_reqs = parse_sent_tick_requests(self.mock_ssl_sock.sent_data)
+        self.assertEqual(len(tail_reqs), 2)
+        expected_tail_from = t_1005 - 1000  # 10:04:59
+        for req in tail_reqs:
+            self.assertEqual(req.fromTimestamp, expected_tail_from)
+
+    @patch("forex_data.data_management.remoteconnector.time.sleep")
+    def test_historical_rate_limit_pacing_and_backoff(self, mock_sleep):
+        """
+        Verify historical tick requests pace calls and retry with backoff
+        without dropping the socket on REQUEST_FREQUENCY_EXCEEDED.
+        """
+        self.connector.tick_request_min_interval_sec = 0.22
+        self.connector.tick_cache_max_hours = 0
+
+        err_res = ProtoOAErrorRes()
+        err_res.errorCode = "REQUEST_FREQUENCY_EXCEEDED"
+        err_res.description = "Historical rate limit exceeded"
+
+        t_ts = int(
+            datetime(2024, 5, 29, 11, 0, 0, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        bid_res = ProtoOAGetTickDataRes()
+        bid_res.ctidTraderAccountId = 123456
+        bid_res.hasMore = False
+        b = bid_res.tickData.add()
+        b.timestamp = t_ts
+        b.tick = 108200
+
+        ask_res = ProtoOAGetTickDataRes()
+        ask_res.ctidTraderAccountId = 123456
+        ask_res.hasMore = False
+        a = ask_res.tickData.add()
+        a.timestamp = t_ts
+        a.tick = 108220
+
+        self.mock_ssl_sock.recv_queue.extend([
+            make_mock_packet(err_res),
+            make_mock_packet(bid_res),
+            make_mock_packet(ask_res),
+        ])
+
+        orig_sock = self.connector._socket
+        df = self.connector.get_data(
+            symbol="EURUSD",
+            timeframe="TICK",
+            start_date="2024-05-29 10:55:00",
+            end_date="2024-05-29 11:05:00",
+        ).collect()
+
+        self.assertEqual(df.height, 1)
+        self.assertIs(self.connector._socket, orig_sock)
+        sleep_args = [call.args[0] for call in mock_sleep.call_args_list]
+        self.assertIn(1.0, sleep_args)
+
+    def test_download_day_raw_respects_raw_tick_fetch_mode(self):
+        """
+        Verify download_day_raw keeps 1m trendbar synthesis when disabled
+        and routes to real _get_tick_data when ctrader_raw_tick_fetch_mode=True.
+        """
+        # 1. Disabled (default): trendbar synthesis path
+        self.connector.ctrader_raw_tick_fetch_mode = False
+        tb_res = ProtoOAGetTrendbarsRes()
+        tb_res.ctidTraderAccountId = 123456
+        tb_res.period = ProtoOATrendbarPeriod.M1
+        tb_res.timestamp = int(
+            datetime(2024, 5, 29, 10, 0, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        b = tb_res.trendbar.add()
+        b.utcTimestampInMinutes = int(
+            datetime(2024, 5, 29, 10, 0, tzinfo=timezone.utc).timestamp() // 60
+        )
+        b.volume = 16
+        b.low = 108000
+        b.deltaOpen = 10
+        b.deltaHigh = 30
+        b.deltaClose = 20
+        self.mock_ssl_sock.recv_queue.append(make_mock_packet(tb_res))
+
+        synth_df = self.connector.download_day_raw(
+            "EURUSD", "2024-05-29", engine="polars"
+        )
+        self.assertEqual(synth_df.height, 4)
+        self.assertGreater(synth_df["ask_volume"][0], 0.0)
+
+        # 2. Enabled: real tick path
+        self.connector.ctrader_raw_tick_fetch_mode = True
+        self.connector.clear_tick_cache()
+        t_ts = int(
+            datetime(2024, 5, 29, 10, 0, 5, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        bid_res = ProtoOAGetTickDataRes()
+        bid_res.ctidTraderAccountId = 123456
+        bid_res.hasMore = False
+        tb = bid_res.tickData.add()
+        tb.timestamp = t_ts
+        tb.tick = 108010
+
+        ask_res = ProtoOAGetTickDataRes()
+        ask_res.ctidTraderAccountId = 123456
+        ask_res.hasMore = False
+        ta = ask_res.tickData.add()
+        ta.timestamp = t_ts
+        ta.tick = 108030
+
+        self.mock_ssl_sock.recv_queue.extend([
+            make_mock_packet(bid_res),
+            make_mock_packet(ask_res),
+        ])
+
+        real_df = self.connector.download_day_raw(
+            "EURUSD", "2024-05-29", engine="polars"
+        )
+        self.assertEqual(real_df.height, 1)
+        self.assertAlmostEqual(real_df["bid"][0], 1.08010, places=5)
+        self.assertAlmostEqual(real_df["ask"][0], 1.08030, places=5)
+        self.assertAlmostEqual(real_df["vwmp"][0], 1.08020, places=5)
+        self.assertAlmostEqual(real_df["ask_volume"][0], 0.0, places=5)
+        self.assertAlmostEqual(real_df["bid_volume"][0], 0.0, places=5)
 
     def test_trendbars_paginated_chunks(self):
         """
@@ -432,6 +846,49 @@ class TestCTraderLiveConnector(unittest.TestCase):
                 "Access Token at https://openapi.ctrader.com/ or check your "
                 "Account ID."
             ) from e
+        finally:
+            conn.close()
+
+    @unittest.skipUnless(
+        os.environ.get("RUN_REALTIME_CONNECTOR_TEST") == "1",
+        "Skipped by default to prevent using API keys in pipeline. "
+        "Run with RUN_REALTIME_CONNECTOR_TEST=1"
+    )
+    def test_live_raw_tick_fetch_mode(self):
+        """Tests live raw tick fetching and MID-OHLC reframing for EURUSD and USDJPY."""
+        conn = CTraderConnector(
+            client_id=os.environ["CTRADER_CLIENT_ID"],
+            client_secret=os.environ["CTRADER_CLIENT_SECRET"],
+            access_token=os.environ["CTRADER_ACCESS_TOKEN"],
+            broker_account_id=os.environ["CTRADER_ACCOUNT_ID"],
+            ctrader_raw_tick_fetch_mode=True,
+        )
+        try:
+            conn.connect()
+            end_dt = datetime.now(timezone.utc)
+            start_dt = end_dt - timedelta(days=3)
+            # Use a 1-hour slice inside the last active weekday session
+            probe_end = end_dt
+            while probe_end.weekday() >= 5:
+                probe_end -= timedelta(days=1)
+            probe_end = probe_end.replace(hour=14, minute=0, second=0, microsecond=0)
+            if probe_end > end_dt:
+                probe_end = end_dt
+            probe_start = max(start_dt, probe_end - timedelta(hours=1))
+            start_str = probe_start.strftime("%Y-%m-%d %H:%M:%S")
+            end_str = probe_end.strftime("%Y-%m-%d %H:%M:%S")
+
+            for sym, min_price, max_price in [
+                ("EURUSD", 0.5, 2.0),
+                ("USDJPY", 50.0, 300.0),
+            ]:
+                df = conn.get_data(sym, "5m", start_str, end_str).collect()
+                self.assertGreater(df.height, 0, f"No raw-tick bars returned for {sym}")
+                self.assertTrue((df["ask"] >= df["bid"]).all())
+                self.assertTrue((df["open"] >= min_price).all())
+                self.assertTrue((df["open"] <= max_price).all())
+                self.assertTrue((df["ask_volume"] == 0.0).all())
+                self.assertTrue((df["bid_volume"] == 0.0).all())
         finally:
             conn.close()
 

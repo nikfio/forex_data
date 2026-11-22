@@ -119,6 +119,10 @@ from .common import (
     TIINGO_TIMEFRAMES,
     CTRADER_PROVIDER,
     CTRADER_CHUNK_SIZE,
+    CTRADER_PRICE_DIVISOR,
+    CTRADER_TICK_REQ_MIN_INTERVAL_SEC,
+    CTRADER_TICK_CACHE_MAX_HOURS,
+    CTRADER_RATE_LIMIT_MAX_RETRIES,
     CTRADER_TIMEFRAMES,
     read_csv,
     PolarsDatetime,
@@ -2196,11 +2200,28 @@ class CTraderConnector(RemoteConnector):
     broker_account_id: str = field(default='', validator=validators.instance_of(str))
     broker_account_is_demo: bool = field(default=True, validator=validators.instance_of(bool))
     chunk_size: int = field(default=CTRADER_CHUNK_SIZE, validator=validators.instance_of(int))
+    ctrader_raw_tick_fetch_mode: bool = field(
+        default=False,
+        validator=validators.instance_of(bool),
+    )
+    tick_request_min_interval_sec: float = field(
+        default=CTRADER_TICK_REQ_MIN_INTERVAL_SEC,
+        validator=validators.instance_of((int, float)),
+        converter=float,
+    )
+    tick_cache_max_hours: int = field(
+        default=CTRADER_TICK_CACHE_MAX_HOURS,
+        validator=validators.instance_of(int),
+    )
     on_token_refresh_callback: Optional[Callable[[], Tuple[str, str]]] = field(default=None, repr=False)
 
     _socket: Any = field(init=False, default=None)
     _symbol_name_to_id: Dict[str, int] = field(init=False, factory=dict)
     _asset_id_to_name: Dict[int, str] = field(init=False, factory=dict)
+    _last_hist_req_monotonic: float = field(init=False, default=0.0, repr=False)
+    _tick_cache: Dict[str, pl.DataFrame] = field(init=False, factory=dict, repr=False)
+    _tick_cache_ranges: Dict[str, Tuple[datetime, datetime]] = field(init=False, factory=dict, repr=False)
+    _tick_cache_lock: threading.Lock = field(init=False, factory=threading.Lock, repr=False)
 
     @classmethod
     def get_default_data_path(cls) -> Path:
@@ -2350,10 +2371,56 @@ class CTraderConnector(RemoteConnector):
         try:
             self.connect()
             return self._send_and_receive_raw(request_msg, expected_res_klass)
+        except ValueError:
+            raise
         except Exception:
             self.close()
             self.connect()
             return self._send_and_receive_raw(request_msg, expected_res_klass)
+
+    def _pace_historical_request(self) -> None:
+        if self.tick_request_min_interval_sec <= 0.0:
+            return
+        now_mono = time.monotonic()
+        if self._last_hist_req_monotonic > 0.0:
+            elapsed = now_mono - self._last_hist_req_monotonic
+            remaining = self.tick_request_min_interval_sec - elapsed
+            if remaining > 0.0:
+                time.sleep(remaining)
+        self._last_hist_req_monotonic = time.monotonic()
+
+    @staticmethod
+    def _is_rate_limit_error(e: Exception) -> bool:
+        msg = str(e).upper()
+        return "REQUEST_FREQUENCY_EXCEEDED" in msg or "RATE_LIMIT" in msg
+
+    def _send_historical_request(self, request_msg: Any, expected_res_klass: Any) -> Any:
+        for attempt in range(CTRADER_RATE_LIMIT_MAX_RETRIES + 1):
+            self._pace_historical_request()
+            try:
+                return self._send_and_receive(request_msg, expected_res_klass)
+            except ValueError as err:
+                if self._is_rate_limit_error(err) and attempt < CTRADER_RATE_LIMIT_MAX_RETRIES:
+                    backoff = float(2 ** attempt)
+                    logger.bind(target='ctrader').warning(
+                        f"cTrader historical rate limit hit (attempt {attempt + 1}/"
+                        f"{CTRADER_RATE_LIMIT_MAX_RETRIES}): {err}. Backing off {backoff:.1f}s..."
+                    )
+                    time.sleep(backoff)
+                    self._last_hist_req_monotonic = time.monotonic()
+                    continue
+                raise
+
+    def clear_tick_cache(self, symbol: Optional[str] = None) -> None:
+        """Clear cached raw tick DataFrames for a specific symbol or all symbols."""
+        with self._tick_cache_lock:
+            if symbol is None:
+                self._tick_cache.clear()
+                self._tick_cache_ranges.clear()
+            else:
+                symbol_norm = symbol.upper().replace("/", "").replace("_", "").replace("-", "")
+                self._tick_cache.pop(symbol_norm, None)
+                self._tick_cache_ranges.pop(symbol_norm, None)
 
     def update_tokens(self, access_token: str, refresh_token: Optional[str] = None) -> None:
         """Update active access_token and refresh_token in memory."""
@@ -2405,9 +2472,36 @@ class CTraderConnector(RemoteConnector):
             raise TickerNotFoundError(f"Symbol {symbol} not found in cTrader symbols.")
 
         if timeframe.lower() == TICK_TIMEFRAME.lower():
-            return self._get_tick_data(symbol_id, start_date, end_date)
+            return self._get_tick_data(symbol_id, symbol_norm, start_date, end_date)
+        elif self.ctrader_raw_tick_fetch_mode:
+            return self._get_bars_from_raw_ticks(
+                symbol_id, symbol_norm, timeframe, start_date, end_date
+            )
         else:
             return self._get_trendbar_data(symbol_id, symbol_norm, timeframe, start_date, end_date)
+
+    def _get_bars_from_raw_ticks(
+        self,
+        symbol_id: int,
+        symbol_norm: str,
+        timeframe: str,
+        start_date: Any,
+        end_date: Any,
+    ) -> PolarsLazyFrame:
+        """Fetch real BID/ASK ticks and reframe into MID-OHLC + real ask/bid bars."""
+        ticks_lf = self._get_tick_data(symbol_id, symbol_norm, start_date, end_date)
+        ticks_df = collect_lazyframe(ticks_lf, self.polars_gpu_engine)
+        if ticks_df.is_empty():
+            return PolarsLazyFrame(schema=POLARS_DTYPE_DICT.TIME_TF_DTYPE)
+
+        reframed = reframe_data(ticks_df.lazy(), timeframe)
+        tf_schema = POLARS_DTYPE_DICT.TIME_TF_DTYPE
+        return (
+            reframed
+            .select(list(tf_schema.keys()))
+            .cast(tf_schema)
+            .sort(COLUMN_NAME.TIMESTAMP)
+        )
 
     @staticmethod
     def _decode_trendbar_records(
@@ -2527,32 +2621,47 @@ class CTraderConnector(RemoteConnector):
         df = df.select(list(tf_schema.keys())).cast(tf_schema).sort("timestamp")
         return df.lazy()
 
-    def _get_tick_data(self, symbol_id: int, start_date: str, end_date: str) -> PolarsLazyFrame:
-        start_dt = any_date_to_datetime64(start_date)
-        end_dt = any_date_to_datetime64(end_date)
+    def _fetch_raw_ticks_range(
+        self,
+        symbol_id: int,
+        symbol_norm: str,
+        start_dt: datetime,
+        end_dt: datetime,
+    ) -> pl.DataFrame:
+        tick_schema = POLARS_DTYPE_DICT.TIME_TICK_DTYPE
+        if start_dt >= end_dt:
+            return pl.DataFrame(schema=tick_schema)
 
-        chunks = []
+        chunks: List[Tuple[datetime, datetime]] = []
         chunk_start = start_dt
         while chunk_start < end_dt:
             chunk_end = min(chunk_start + timedelta(days=7), end_dt)
             chunks.append((chunk_start, chunk_end))
             chunk_start = chunk_end
 
-        all_dfs = []
+        all_dfs: List[pl.DataFrame] = []
         for c_start, c_end in chunks:
-            bid_df = self._fetch_ticks_type(symbol_id, 1, c_start, c_end)  # 1 = BID
-            ask_df = self._fetch_ticks_type(symbol_id, 2, c_start, c_end)  # 2 = ASK
+            bid_df = self._fetch_ticks_type(
+                symbol_id, 1, c_start, c_end, symbol_norm=symbol_norm
+            )  # 1 = BID
+            ask_df = self._fetch_ticks_type(
+                symbol_id, 2, c_start, c_end, symbol_norm=symbol_norm
+            )  # 2 = ASK
 
             if bid_df.height == 0 and ask_df.height == 0:
                 continue
 
             merged = bid_df.join(ask_df, on="timestamp", how="full")
-            merged = merged.with_columns(
-                pl.coalesce(["timestamp", "timestamp_right"]).alias("timestamp")
-            ).drop("timestamp_right").sort("timestamp")
+            merged = (
+                merged.with_columns(
+                    pl.coalesce(["timestamp", "timestamp_right"]).alias("timestamp")
+                )
+                .drop("timestamp_right")
+                .sort("timestamp")
+            )
             merged = merged.with_columns([
                 pl.col("bid").forward_fill(),
-                pl.col("ask").forward_fill()
+                pl.col("ask").forward_fill(),
             ]).drop_nulls(subset=["bid", "ask"])
 
             if merged.height == 0:
@@ -2561,25 +2670,141 @@ class CTraderConnector(RemoteConnector):
             merged = merged.with_columns([
                 pl.lit(0.0, dtype=pl.Float32).alias(COLUMN_NAME.ASK_VOLUME),
                 pl.lit(0.0, dtype=pl.Float32).alias(COLUMN_NAME.BID_VOLUME),
-                ((pl.col("ask") + pl.col("bid")) / 2.0).cast(pl.Float32).alias(COLUMN_NAME.VWMP)
+                ((pl.col("ask") + pl.col("bid")) / 2.0)
+                .cast(pl.Float32)
+                .alias(COLUMN_NAME.VWMP),
             ])
 
-            tick_schema = POLARS_DTYPE_DICT.TIME_TICK_DTYPE
             final_df = merged.select(list(tick_schema.keys())).cast(tick_schema)
             all_dfs.append(final_df)
 
         if not all_dfs:
-            return PolarsLazyFrame(schema=POLARS_DTYPE_DICT.TIME_TICK_DTYPE)
+            return pl.DataFrame(schema=tick_schema)
 
-        combined_df = pl.concat(all_dfs).unique(subset=[COLUMN_NAME.TIMESTAMP], keep='first', maintain_order=True).sort(COLUMN_NAME.TIMESTAMP)
-        return business_days_data(combined_df.lazy())
+        return (
+            pl.concat(all_dfs)
+            .sort(COLUMN_NAME.TIMESTAMP)
+            .unique(subset=[COLUMN_NAME.TIMESTAMP], keep="last", maintain_order=True)
+        )
 
-    def _fetch_ticks_type(self, symbol_id: int, quote_type: int, start: Any, end: Any) -> pl.DataFrame:
-        from_ts = int(pd.to_datetime(start, utc=True).timestamp() * 1000)
-        to_ts = int(pd.to_datetime(end, utc=True).timestamp() * 1000)
+    def _get_tick_data(
+        self,
+        symbol_id: int,
+        symbol_norm: str,
+        start_date: Any,
+        end_date: Any,
+    ) -> PolarsLazyFrame:
+        start_dt = normalize_to_naive_utc(start_date, to_pydatetime=True)
+        end_dt = normalize_to_naive_utc(end_date, to_pydatetime=True)
+        tick_schema = POLARS_DTYPE_DICT.TIME_TICK_DTYPE
 
-        all_timestamps = []
-        all_prices = []
+        if start_dt >= end_dt:
+            return PolarsLazyFrame(schema=tick_schema)
+
+        if self.tick_cache_max_hours <= 0:
+            raw_df = self._fetch_raw_ticks_range(symbol_id, symbol_norm, start_dt, end_dt)
+        else:
+            with self._tick_cache_lock:
+                now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+                effective_end = min(end_dt, now_utc)
+                cached_df = self._tick_cache.get(symbol_norm)
+                cached_range = self._tick_cache_ranges.get(symbol_norm)
+
+                if (
+                    cached_df is not None
+                    and cached_range is not None
+                    and start_dt <= cached_range[1]
+                    and end_dt >= cached_range[0]
+                ):
+                    cov_start, cov_end = cached_range
+                    pieces: List[pl.DataFrame] = []
+
+                    if start_dt < cov_start:
+                        head_end = min(end_dt, cov_start + timedelta(seconds=1))
+                        head_df = self._fetch_raw_ticks_range(
+                            symbol_id, symbol_norm, start_dt, head_end
+                        )
+                        if not head_df.is_empty():
+                            pieces.append(head_df)
+
+                    if not cached_df.is_empty():
+                        pieces.append(cached_df)
+
+                    if end_dt > cov_end:
+                        tail_start = max(start_dt, cov_end - timedelta(seconds=1))
+                        tail_df = self._fetch_raw_ticks_range(
+                            symbol_id, symbol_norm, tail_start, end_dt
+                        )
+                        if not tail_df.is_empty():
+                            pieces.append(tail_df)
+
+                    if pieces:
+                        raw_df = (
+                            pl.concat(pieces)
+                            .sort(COLUMN_NAME.TIMESTAMP)
+                            .unique(
+                                subset=[COLUMN_NAME.TIMESTAMP],
+                                keep="last",
+                                maintain_order=True,
+                            )
+                        )
+                    else:
+                        raw_df = pl.DataFrame(schema=tick_schema)
+
+                    new_cov_start = min(cov_start, start_dt)
+                    new_cov_end = max(cov_end, effective_end)
+                    cutoff = new_cov_end - timedelta(hours=self.tick_cache_max_hours)
+                    if new_cov_start < cutoff:
+                        stored_df = raw_df.filter(pl.col(COLUMN_NAME.TIMESTAMP) >= cutoff)
+                        self._tick_cache[symbol_norm] = stored_df
+                        self._tick_cache_ranges[symbol_norm] = (cutoff, new_cov_end)
+                    else:
+                        self._tick_cache[symbol_norm] = raw_df
+                        self._tick_cache_ranges[symbol_norm] = (new_cov_start, new_cov_end)
+                else:
+                    raw_df = self._fetch_raw_ticks_range(
+                        symbol_id, symbol_norm, start_dt, end_dt
+                    )
+                    if cached_range is None or effective_end >= cached_range[1]:
+                        cutoff = effective_end - timedelta(hours=self.tick_cache_max_hours)
+                        if start_dt < cutoff:
+                            stored_df = raw_df.filter(
+                                pl.col(COLUMN_NAME.TIMESTAMP) >= cutoff
+                            )
+                            self._tick_cache[symbol_norm] = stored_df
+                            self._tick_cache_ranges[symbol_norm] = (cutoff, effective_end)
+                        else:
+                            self._tick_cache[symbol_norm] = raw_df
+                            self._tick_cache_ranges[symbol_norm] = (start_dt, effective_end)
+
+        if raw_df.is_empty():
+            return PolarsLazyFrame(schema=tick_schema)
+
+        filtered = raw_df.filter(
+            (pl.col(COLUMN_NAME.TIMESTAMP) >= start_dt)
+            & (pl.col(COLUMN_NAME.TIMESTAMP) <= end_dt)
+        )
+        if filtered.is_empty():
+            return PolarsLazyFrame(schema=tick_schema)
+
+        return business_days_data(filtered.lazy())
+
+    def _fetch_ticks_type(
+        self,
+        symbol_id: int,
+        quote_type: int,
+        start: Any,
+        end: Any,
+        symbol_norm: str = "",
+    ) -> pl.DataFrame:
+        start_dt = normalize_to_naive_utc(start, to_pydatetime=True)
+        end_dt = normalize_to_naive_utc(end, to_pydatetime=True)
+        from_ts = int(start_dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+        to_ts = int(end_dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+        digits = 3 if "JPY" in symbol_norm.upper() else 5
+        pages_ts: List[List[int]] = []
+        pages_prices: List[List[float]] = []
 
         current_to = to_ts
         while current_to > from_ts:
@@ -2590,38 +2815,53 @@ class CTraderConnector(RemoteConnector):
             req.fromTimestamp = from_ts
             req.toTimestamp = current_to
 
-            res = self._send_and_receive(req, ProtoOAGetTickDataRes)
+            res = self._send_historical_request(req, ProtoOAGetTickDataRes)
             ticks = res.tickData
             if not ticks:
                 break
 
-            current_time = ticks[0].timestamp
+            current_time = int(ticks[0].timestamp)
+            current_tick = int(ticks[0].tick)
             chunk_timestamps = [current_time]
-            chunk_prices = [ticks[0].tick / 100000.0]
+            chunk_prices = [round(current_tick / CTRADER_PRICE_DIVISOR, digits)]
 
             for tick in ticks[1:]:
-                current_time -= tick.timestamp
+                current_time += int(tick.timestamp)
+                current_tick += int(tick.tick)
                 chunk_timestamps.append(current_time)
-                chunk_prices.append(tick.tick / 100000.0)
+                chunk_prices.append(round(current_tick / CTRADER_PRICE_DIVISOR, digits))
 
-            all_timestamps = chunk_timestamps + all_timestamps
-            all_prices = chunk_prices + all_prices
+            # Each page arrives newest-first; reverse to chronological order
+            chunk_timestamps.reverse()
+            chunk_prices.reverse()
+            pages_ts.append(chunk_timestamps)
+            pages_prices.append(chunk_prices)
 
-            if res.hasMore:
-                oldest_ts = chunk_timestamps[-1]
+            oldest_ts = min(chunk_timestamps)
+            if res.hasMore and oldest_ts < current_to and oldest_ts > from_ts:
                 current_to = oldest_ts - 1
             else:
                 break
 
         col_name = "bid" if quote_type == 1 else "ask"
-        if not all_timestamps:
+        if not pages_ts:
             return pl.DataFrame(schema={"timestamp": pl.Datetime("ms"), col_name: pl.Float32})
 
+        all_timestamps: List[int] = []
+        all_prices: List[float] = []
+        for ts_page, price_page in zip(reversed(pages_ts), reversed(pages_prices)):
+            all_timestamps.extend(ts_page)
+            all_prices.extend(price_page)
+
         dt_series = pl.Series("timestamp", all_timestamps, dtype=pl.Int64).cast(pl.Datetime("ms"))
-        return pl.DataFrame({
-            "timestamp": dt_series,
-            col_name: pl.Series(all_prices, dtype=pl.Float32)
-        })
+        return (
+            pl.DataFrame({
+                "timestamp": dt_series,
+                col_name: pl.Series(all_prices, dtype=pl.Float32),
+            })
+            .sort("timestamp")
+            .unique(subset=["timestamp"], keep="last", maintain_order=True)
+        )
 
     def get_recent_data(self, symbol: str, timeframe: str, interval_window: timedelta) -> PolarsLazyFrame:
         """
@@ -2656,6 +2896,17 @@ class CTraderConnector(RemoteConnector):
         symbol_id = self._symbol_name_to_id.get(symbol_norm)
         if symbol_id is None:
             raise TickerNotFoundError(f"Symbol {ticker} not found in cTrader symbols.")
+
+        if self.ctrader_raw_tick_fetch_mode:
+            ticks_lf = self._get_tick_data(
+                symbol_id,
+                symbol_norm,
+                start_dt,
+                end_dt - timedelta(milliseconds=1),
+            )
+            if engine == 'polars_lazy':
+                return ticks_lf
+            return collect_lazyframe(ticks_lf, self.polars_gpu_engine)
 
         from_ts = int(start_dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
         to_ts = int(end_dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
