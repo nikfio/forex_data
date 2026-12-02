@@ -2523,7 +2523,7 @@ class CTraderConnector(RemoteConnector):
             # 50/50 volume split formula applied directly to tick volume
             ask_vol = 0.5 * vol
             bid_vol = 0.5 * vol
-            vwmp = (open_p + high_p + low_p + close_p) / 4.0
+            vwmp_avg = (open_p + high_p + low_p + close_p) / 4.0
 
             records.append({
                 "timestamp": ts,
@@ -2535,8 +2535,8 @@ class CTraderConnector(RemoteConnector):
                 "bid": close_p - spread_offset,
                 "ask_volume": ask_vol,
                 "bid_volume": bid_vol,
-                "vwmp": vwmp,
-                "vwmp_avg": vwmp,
+                "vwmp": close_p,
+                "vwmp_avg": vwmp_avg,
             })
         return records
 
@@ -2667,9 +2667,11 @@ class CTraderConnector(RemoteConnector):
             if merged.height == 0:
                 continue
 
+            # Assign 0.5/0.5 unit tick-count volume per tick so reframe_data
+            # sums ask_volume + bid_volume = N_ticks_in_bar for VWAP weights.
             merged = merged.with_columns([
-                pl.lit(0.0, dtype=pl.Float32).alias(COLUMN_NAME.ASK_VOLUME),
-                pl.lit(0.0, dtype=pl.Float32).alias(COLUMN_NAME.BID_VOLUME),
+                pl.lit(0.5, dtype=pl.Float32).alias(COLUMN_NAME.ASK_VOLUME),
+                pl.lit(0.5, dtype=pl.Float32).alias(COLUMN_NAME.BID_VOLUME),
                 ((pl.col("ask") + pl.col("bid")) / 2.0)
                 .cast(pl.Float32)
                 .alias(COLUMN_NAME.VWMP),

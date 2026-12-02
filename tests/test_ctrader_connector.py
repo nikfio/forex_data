@@ -220,6 +220,14 @@ class TestCTraderConnector(unittest.TestCase):
         self.assertAlmostEqual(df["open"][0], 1.08050, places=5)
         self.assertAlmostEqual(df["high"][0], 1.08100, places=5)
         self.assertAlmostEqual(df["close"][0], 1.08080, places=5)
+        # vwmp tracks bar close while vwmp_avg tracks OHLC4 mean (non-zero vwap_trend)
+        self.assertAlmostEqual(df["vwmp"][0], 1.08080, places=5)
+        self.assertAlmostEqual(
+            df["vwmp_avg"][0],
+            (1.08050 + 1.08100 + 1.08000 + 1.08080) / 4.0,
+            places=5,
+        )
+        self.assertNotAlmostEqual(df["vwmp"][0], df["vwmp_avg"][0], places=5)
 
         # 50/50 Volume Split Verification:
         # Bar 1: total volume = 1000 -> ask_volume = 500, bid_volume = 500
@@ -320,8 +328,8 @@ class TestCTraderConnector(unittest.TestCase):
         self.assertAlmostEqual(df["bid"][1], 1.08120, places=5)
         self.assertAlmostEqual(df["ask"][1], 1.08140, places=5)
         self.assertAlmostEqual(df["vwmp"][1], 1.08130, places=5)
-        self.assertAlmostEqual(df["ask_volume"][0], 0.0, places=5)
-        self.assertAlmostEqual(df["bid_volume"][0], 0.0, places=5)
+        self.assertAlmostEqual(df["ask_volume"][0], 0.5, places=5)
+        self.assertAlmostEqual(df["bid_volume"][0], 0.5, places=5)
 
     def test_get_tick_data_multipage_pagination_and_jpy_scaling(self):
         """
@@ -391,7 +399,7 @@ class TestCTraderConnector(unittest.TestCase):
         """
         When ctrader_raw_tick_fetch_mode=True, non-tick timeframes fetch raw
         BID/ASK ticks and reframe into MID-OHLC bars with real ask/bid quotes
-        and zero volume.
+        and 50/50 tick-count volume (ask_volume + bid_volume == N_ticks).
         """
         self.connector.ctrader_raw_tick_fetch_mode = True
         self.assertTrue(self.connector.ctrader_raw_tick_fetch_mode)
@@ -457,8 +465,14 @@ class TestCTraderConnector(unittest.TestCase):
         self.assertAlmostEqual(df["ask"][0], 1.08030, places=5)
         self.assertAlmostEqual(df["bid"][0], 1.08020, places=5)
         self.assertAlmostEqual(df["vwmp"][0], 1.08025, places=5)
-        self.assertAlmostEqual(df["ask_volume"][0], 0.0, places=5)
-        self.assertAlmostEqual(df["bid_volume"][0], 0.0, places=5)
+        self.assertAlmostEqual(
+            df["vwmp_avg"][0],
+            (1.08010 + 1.08060 + 1.08025) / 3.0,
+            places=5,
+        )
+        # 3 ticks in the 5m bar -> 0.5/0.5 per tick sums to 1.5 / 1.5 (total = 3.0)
+        self.assertAlmostEqual(df["ask_volume"][0], 1.5, places=5)
+        self.assertAlmostEqual(df["bid_volume"][0], 1.5, places=5)
 
     def test_raw_tick_fetch_mode_yaml_config_loading(self):
         """
@@ -699,8 +713,8 @@ class TestCTraderConnector(unittest.TestCase):
         self.assertAlmostEqual(real_df["bid"][0], 1.08010, places=5)
         self.assertAlmostEqual(real_df["ask"][0], 1.08030, places=5)
         self.assertAlmostEqual(real_df["vwmp"][0], 1.08020, places=5)
-        self.assertAlmostEqual(real_df["ask_volume"][0], 0.0, places=5)
-        self.assertAlmostEqual(real_df["bid_volume"][0], 0.0, places=5)
+        self.assertAlmostEqual(real_df["ask_volume"][0], 0.5, places=5)
+        self.assertAlmostEqual(real_df["bid_volume"][0], 0.5, places=5)
 
     def test_trendbars_paginated_chunks(self):
         """
@@ -887,8 +901,8 @@ class TestCTraderLiveConnector(unittest.TestCase):
                 self.assertTrue((df["ask"] >= df["bid"]).all())
                 self.assertTrue((df["open"] >= min_price).all())
                 self.assertTrue((df["open"] <= max_price).all())
-                self.assertTrue((df["ask_volume"] == 0.0).all())
-                self.assertTrue((df["bid_volume"] == 0.0).all())
+                self.assertTrue((df["ask_volume"] > 0.0).all())
+                self.assertTrue((df["bid_volume"] == df["ask_volume"]).all())
         finally:
             conn.close()
 
