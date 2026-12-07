@@ -220,6 +220,13 @@ class TestCTraderConnector(unittest.TestCase):
         self.assertAlmostEqual(df["open"][0], 1.08050, places=5)
         self.assertAlmostEqual(df["high"][0], 1.08100, places=5)
         self.assertAlmostEqual(df["close"][0], 1.08080, places=5)
+        # Default synthetic full spread is 0.3 pips (0.00003), split symmetrically
+        self.assertAlmostEqual(
+            float(df["ask"][0] - df["bid"][0]), 0.00003, places=5
+        )
+        self.assertAlmostEqual(
+            float((df["ask"][0] + df["bid"][0]) / 2.0), 1.08080, places=5
+        )
         # vwmp tracks bar close while vwmp_avg tracks OHLC4 mean (non-zero vwap_trend)
         self.assertAlmostEqual(df["vwmp"][0], 1.08080, places=5)
         self.assertAlmostEqual(
@@ -239,6 +246,36 @@ class TestCTraderConnector(unittest.TestCase):
         self.assertAlmostEqual(df["ask_volume"][1], 1200.0)
         self.assertAlmostEqual(df["bid_volume"][1], 1200.0)
         self.assertAlmostEqual(df["ask_volume"][1] + df["bid_volume"][1], 2400.0)
+
+    def test_trendbar_spread_uses_cached_live_ticks(self):
+        """
+        Verify _resolve_trendbar_spread uses the median spread from cached live
+        ticks when available, and falls back to 0.3 pips (5-digit) / 0.003 (JPY).
+        """
+        self.assertAlmostEqual(
+            self.connector._resolve_trendbar_spread("EURUSD", 5), 0.00003, places=6
+        )
+        self.assertAlmostEqual(
+            self.connector._resolve_trendbar_spread("USDJPY", 3), 0.003, places=6
+        )
+        with self.connector._tick_cache_lock:
+            self.connector._tick_cache["EURUSD"] = pl.DataFrame(
+                {
+                    "timestamp": [
+                        datetime(2026, 12, 7, 1, 0, 0),
+                        datetime(2026, 12, 7, 1, 0, 5),
+                        datetime(2026, 12, 7, 1, 0, 10),
+                    ],
+                    "ask": [1.08256, 1.08259, 1.08262],
+                    "bid": [1.08254, 1.08255, 1.08258],
+                }
+            )
+        try:
+            resolved = self.connector._resolve_trendbar_spread("EURUSD", 5)
+            self.assertAlmostEqual(resolved, 0.00004, places=6)
+        finally:
+            with self.connector._tick_cache_lock:
+                self.connector._tick_cache.pop("EURUSD", None)
 
     def test_trendbars_4h_reframing(self):
         """

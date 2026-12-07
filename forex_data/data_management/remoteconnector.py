@@ -2503,13 +2503,46 @@ class CTraderConnector(RemoteConnector):
             .sort(COLUMN_NAME.TIMESTAMP)
         )
 
+    def _resolve_trendbar_spread(self, symbol_norm: str, digits: int) -> float:
+        """
+        Return an estimated full bid-ask spread for synthetic trendbar ask/bid
+        columns: prefers the median spread from cached live ticks when available,
+        otherwise falls back to a realistic interbank FX default (0.3 pips).
+        """
+        default_spread = 0.00003 if digits == 5 else 0.003
+        with self._tick_cache_lock:
+            cached_df = self._tick_cache.get(symbol_norm)
+            if (
+                cached_df is not None
+                and not cached_df.is_empty()
+                and COLUMN_NAME.ASK in cached_df.columns
+                and COLUMN_NAME.BID in cached_df.columns
+            ):
+                recent = cached_df.tail(200)
+                spreads = (
+                    recent.select(
+                        (pl.col(COLUMN_NAME.ASK) - pl.col(COLUMN_NAME.BID)).alias("_sp")
+                    )
+                    .filter(pl.col("_sp").is_finite() & (pl.col("_sp") > 0.0))
+                )
+                if spreads.height > 0:
+                    med = spreads["_sp"].median()
+                    if med is not None and float(med) > 0.0:
+                        return float(med)
+        return default_spread
+
     @staticmethod
     def _decode_trendbar_records(
         trendbars: Any,
         scale: float,
         spread_offset: float,
     ) -> List[Dict[str, Any]]:
-        """Decode protobuf trendbars into normalized OHLCV dictionary records."""
+        """Decode protobuf trendbars into normalized OHLCV dictionary records.
+
+        ``spread_offset`` is the full bid-ask spread; half is applied above and
+        below ``close`` so ``ask - bid == spread_offset``.
+        """
+        half_spread = float(spread_offset) / 2.0
         records: List[Dict[str, Any]] = []
         for b in trendbars:
             ts = datetime.fromtimestamp(
@@ -2531,8 +2564,8 @@ class CTraderConnector(RemoteConnector):
                 "high": high_p,
                 "low": low_p,
                 "close": close_p,
-                "ask": close_p + spread_offset,
-                "bid": close_p - spread_offset,
+                "ask": close_p + half_spread,
+                "bid": close_p - half_spread,
                 "ask_volume": ask_vol,
                 "bid_volume": bid_vol,
                 "vwmp": close_p,
@@ -2574,7 +2607,7 @@ class CTraderConnector(RemoteConnector):
 
         digits = 3 if "JPY" in symbol_norm else 5
         scale = float(10 ** digits)
-        spread_offset = 0.00010 if digits == 5 else 0.010
+        spread_offset = self._resolve_trendbar_spread(symbol_norm, digits)
 
         max_bars = max(int(self.chunk_size or CTRADER_CHUNK_SIZE), 1)
         span_ms = max_bars * tf_ms
@@ -2927,7 +2960,7 @@ class CTraderConnector(RemoteConnector):
 
         digits = 3 if "JPY" in symbol_norm else 5
         scale = float(10 ** digits)
-        spread_offset = 0.00010 if digits == 5 else 0.010
+        spread_offset = self._resolve_trendbar_spread(symbol_norm, digits)
         half_spread = spread_offset / 2.0
 
         records = []
