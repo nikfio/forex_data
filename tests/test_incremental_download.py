@@ -204,3 +204,50 @@ class TestIncrementalDownload(unittest.TestCase):
             )
         finally:
             manager.close()
+
+    def test_download_year_returns_empty_without_sort_error_when_data_unavailable(
+        self,
+    ) -> None:
+        """Test _download_year handles empty month without sorting a 0-col frame."""
+        db_dir = self.root_path / "empty_unavailable_db"
+
+        def mock_empty_download(
+            t, y, m, engine="polars_lazy", start_date=None, end_date=None, **kwargs
+        ):
+            return pl.DataFrame().lazy()
+
+        with patch.object(
+            DukascopyConnector,
+            "get_available_tickers",
+            return_value=["EURUSD"],
+        ):
+            manager = HistoricalManagerDB(
+                data_path=str(db_dir),
+                download_overlap_margin="2h",
+                volume_data=True,
+            )
+        try:
+            with patch.object(
+                LocalDBYearConnector,
+                "read_last_timestamp",
+                return_value=None,
+            ):
+                with patch.object(
+                    DukascopyConnector,
+                    "download_month_raw",
+                    side_effect=mock_empty_download,
+                ):
+                    with patch.object(
+                        DukascopyConnector,
+                        "get_available_tickers",
+                        return_value=["EURUSD"],
+                    ):
+                        result = manager._download_year(
+                            "EURUSD", 2026, start_month=12, end_month=12
+                        )
+            collected = (
+                result.collect() if isinstance(result, pl.LazyFrame) else result
+            )
+            self.assertEqual(collected.height, 0)
+        finally:
+            manager.close()

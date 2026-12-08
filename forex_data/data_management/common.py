@@ -1092,19 +1092,23 @@ def shape_dataframe(dataframe):
 def sort_dataframe(dataframe, column):
 
     if isinstance(dataframe, pandas_dataframe):
-
+        if dataframe.empty and column not in dataframe.columns:
+            return dataframe
         return dataframe.sort_values(by=[column])
 
     elif isinstance(dataframe, Table):
-
+        if dataframe.num_rows == 0 and column not in dataframe.column_names:
+            return dataframe
         return dataframe.sort_by(column)
 
     elif isinstance(dataframe, PolarsDataFrame):
-
+        if len(dataframe.columns) == 0:
+            return dataframe
         return dataframe.sort(column, nulls_last=True)
 
     elif isinstance(dataframe, PolarsLazyFrame):
-
+        if len(dataframe.collect_schema().names()) == 0:
+            return dataframe
         return dataframe.sort(column, nulls_last=True)
 
     else:

@@ -841,6 +841,8 @@ class HistoricalManagerDB:
                 on_partial_flush(sort_dataframe(year_tick_df, COLUMN_NAME.TIMESTAMP))
             raise
 
+        if is_empty_dataframe(year_tick_df):
+            return year_tick_df
         return sort_dataframe(year_tick_df,
                               COLUMN_NAME.TIMESTAMP)
 
