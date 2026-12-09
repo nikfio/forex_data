@@ -1290,6 +1290,116 @@ class DukascopyConnector(RemoteConnector):
         self._tickers_cache = sorted(list(tickers_set))
         return self._tickers_cache
 
+    def _pandas_ticks_to_polars(
+        self,
+        pandas_df: pd.DataFrame,
+        engine: str = 'polars_lazy',
+    ) -> Union[PolarsDataFrame, PolarsLazyFrame]:
+        """Convert tick_vault DataFrame to normalized TIME_TICK_DTYPE Polars frame."""
+        if pandas_df is None or pandas_df.empty:
+            empty_df = PolarsDataFrame(schema=POLARS_DTYPE_DICT.TIME_TICK_DTYPE)
+            return empty_df.lazy() if engine == 'polars_lazy' else empty_df
+
+        pl_df = pl.from_pandas(pandas_df).lazy()
+        pl_df = pl_df.rename({"time": COLUMN_NAME.TIMESTAMP})
+        pl_df = pl_df.filter(
+            (pl.col(COLUMN_NAME.ASK_VOLUME) > 0.0) &
+            (pl.col(COLUMN_NAME.BID_VOLUME) > 0.0) &
+            (pl.col(COLUMN_NAME.ASK) > 0.0) &
+            (pl.col(COLUMN_NAME.BID) > 0.0)
+        )
+        total_vol = pl.col(COLUMN_NAME.ASK_VOLUME) + pl.col(COLUMN_NAME.BID_VOLUME)
+        weighted_price = (
+            pl.col(COLUMN_NAME.BID) * pl.col(COLUMN_NAME.ASK_VOLUME) +
+            pl.col(COLUMN_NAME.ASK) * pl.col(COLUMN_NAME.BID_VOLUME)
+        )
+        pl_df = pl_df.with_columns([
+            pl.col(COLUMN_NAME.ASK_VOLUME).cast(pl.Float32),
+            pl.col(COLUMN_NAME.BID_VOLUME).cast(pl.Float32),
+            (weighted_price / total_vol).cast(pl.Float32).alias(COLUMN_NAME.VWMP),
+        ])
+        pl_df = (
+            pl_df.select(list(POLARS_DTYPE_DICT.TIME_TICK_DTYPE.keys()))
+            .cast(POLARS_DTYPE_DICT.TIME_TICK_DTYPE)
+            .unique(subset=[COLUMN_NAME.TIMESTAMP], keep='first', maintain_order=True)
+            .sort(COLUMN_NAME.TIMESTAMP)
+        )
+        pl_df = business_days_data(pl_df)
+        return pl_df if engine == 'polars_lazy' else collect_lazyframe(pl_df, self.polars_gpu_engine)
+
+    def download_range_raw(
+        self,
+        ticker: str,
+        start_date: Any,
+        end_date: Any,
+        engine: str = 'polars',
+        stop_event: Optional[threading.Event] = None,
+        infinite_retries: bool = True,
+        cooldown_retries: int = 2,
+        max_retry_attempts: int = 3,
+    ) -> Union[PolarsDataFrame, PolarsLazyFrame]:
+        """Download raw tick data from Dukascopy for an arbitrary UTC window."""
+        ticker_upper = ticker.upper()
+        if ticker_upper not in self.get_available_tickers():
+            raise TickerNotFoundError(f"Ticker {ticker_upper} is not supported by Dukascopy.")
+        if engine not in ('polars', 'polars_lazy'):
+            raise ValueError(f"Unsupported engine: {engine}. Only 'polars' and 'polars_lazy' are supported.")
+        if not HAS_TICK_VAULT or download_range is None or read_tick_data is None:
+            raise RuntimeError("tick_vault is not installed.")
+
+        start = normalize_to_naive_utc(start_date, to_pydatetime=True).replace(minute=0, second=0, microsecond=0)
+        end = normalize_to_naive_utc(end_date, to_pydatetime=True)
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        if end > now_utc:
+            end = now_utc
+        if start >= end:
+            empty_df = PolarsDataFrame(schema=POLARS_DTYPE_DICT.TIME_TICK_DTYPE)
+            return empty_df.lazy() if engine == 'polars_lazy' else empty_df
+
+        self._ensure_temporary_folder(exist_ok=True)
+        self._setup_tick_vault_logging()
+        if reload_config is not None:
+            reload_config(
+                base_directory=str(self._temporary_data_path),
+                worker_per_proxy=3,
+                fetch_max_retry_attempts=max(int(max_retry_attempts), 0),
+                fetch_infinite_retries=bool(infinite_retries),
+                fetch_cooldown_retries=int(cooldown_retries),
+            )
+
+        try:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+
+            dl_kwargs: Dict[str, Any] = {
+                "symbol": ticker_upper,
+                "start": start,
+                "end": end,
+            }
+            if stop_event is not None:
+                dl_kwargs["stop_event"] = stop_event
+
+            try:
+                loop.run_until_complete(download_range(**dl_kwargs))
+            except Exception as dl_err:
+                logger.bind(target='dukascopy').error(
+                    f"Dukascopy download_range failed for {ticker_upper} [{start}, {end}]: {dl_err}"
+                )
+                raise
+
+            pandas_df = read_tick_data(
+                symbol=ticker_upper,
+                start=start,
+                end=end,
+                strict=False,
+            )
+            return self._pandas_ticks_to_polars(pandas_df, engine=engine)
+        finally:
+            self.clear_temporary_folder()
+
     def download_month_raw(
         self,
         ticker: str,
@@ -1397,7 +1507,13 @@ class DukascopyConnector(RemoteConnector):
             if stop_event is not None:
                 dl_kwargs["stop_event"] = stop_event
 
-            loop.run_until_complete(download_range(**dl_kwargs))
+            try:
+                loop.run_until_complete(download_range(**dl_kwargs))
+            except Exception as dl_err:
+                logger.bind(target='dukascopy').error(
+                    f"Dukascopy download_range failed for {ticker_upper} {year}-{month_num:02d}: {dl_err}"
+                )
+                raise
 
             read_end = end
             if stop_event is not None and stop_event.is_set() and MetadataDB is not None:
@@ -1428,48 +1544,7 @@ class DukascopyConnector(RemoteConnector):
                     return empty_df.lazy() if engine == 'polars_lazy' else empty_df
                 raise
 
-            if pandas_df.empty:
-                logger.bind(target='dukascopy').warning(f"No data returned for {ticker_upper} {year}-{month_num}")
-                empty_df = PolarsDataFrame(schema=POLARS_DTYPE_DICT.TIME_TICK_DTYPE)
-                return empty_df.lazy() if engine == 'polars_lazy' else empty_df
-
-            # Convert to Polars LazyFrame
-            pl_df = pl.from_pandas(pandas_df).lazy()
-
-            # Rename columns to match TIME_TICK_DTYPE
-            pl_df = pl_df.rename({"time": COLUMN_NAME.TIMESTAMP})
-
-            # Ensure any volume and price raw values are strictly positive (> 0.0)
-            pl_df = pl_df.filter(
-                (pl.col(COLUMN_NAME.ASK_VOLUME) > 0.0) &
-                (pl.col(COLUMN_NAME.BID_VOLUME) > 0.0) &
-                (pl.col(COLUMN_NAME.ASK) > 0.0) &
-                (pl.col(COLUMN_NAME.BID) > 0.0)
-            )
-
-            # Calculate vwmp (volume weighted mid price) using regular formula with volumes
-            total_vol = pl.col(COLUMN_NAME.ASK_VOLUME) + pl.col(COLUMN_NAME.BID_VOLUME)
-            weighted_price = (
-                pl.col(COLUMN_NAME.BID) * pl.col(COLUMN_NAME.ASK_VOLUME) +
-                pl.col(COLUMN_NAME.ASK) * pl.col(COLUMN_NAME.BID_VOLUME)
-            )
-
-            pl_df = pl_df.with_columns([
-                pl.col(COLUMN_NAME.ASK_VOLUME).cast(pl.Float32),
-                pl.col(COLUMN_NAME.BID_VOLUME).cast(pl.Float32),
-                (weighted_price / total_vol).cast(pl.Float32).alias(COLUMN_NAME.VWMP)
-            ])
-
-            # Cast to required TICK schema
-            pl_df = pl_df.select(list(POLARS_DTYPE_DICT.TIME_TICK_DTYPE.keys())).cast(POLARS_DTYPE_DICT.TIME_TICK_DTYPE)
-
-            # Deduplicate on timestamp and sort chronologically
-            pl_df = pl_df.unique(subset=[COLUMN_NAME.TIMESTAMP], keep='first', maintain_order=True).sort(COLUMN_NAME.TIMESTAMP)
-
-            # Filter out business days/hours using standard helper
-            pl_df = business_days_data(pl_df)
-
-            return pl_df if engine == 'polars_lazy' else collect_lazyframe(pl_df, self.polars_gpu_engine)
+            return self._pandas_ticks_to_polars(pandas_df, engine=engine)
         finally:
             self.clear_temporary_folder()
 
@@ -1565,7 +1640,13 @@ class DukascopyConnector(RemoteConnector):
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
 
-            loop.run_until_complete(download_range(symbol=symbol_upper, start=start, end=end))
+            try:
+                loop.run_until_complete(download_range(symbol=symbol_upper, start=start, end=end))
+            except Exception as dl_err:
+                logger.bind(target='dukascopy').error(
+                    f"Dukascopy recent download_range failed for {symbol_upper}: {dl_err}"
+                )
+                raise
 
             # Read downloaded tick data
             pandas_df = read_tick_data(symbol=symbol_upper, start=start, end=end, strict=False)

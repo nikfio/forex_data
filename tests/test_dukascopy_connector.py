@@ -5,13 +5,15 @@ Created on Thu May 21 00:30:00 2026
 @author: Antigravity
 """
 
+import asyncio
 import logging
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch, MagicMock
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import pandas as pd
 import polars as pl
@@ -21,7 +23,12 @@ from forex_data.data_management.common import (
     DEFAULT_PATHS
 )
 from forex_data.data_management.remoteconnector import InterceptHandler
+from tick_vault.chunk import TickChunk
 from tick_vault.config import CONFIG, reload_config
+from tick_vault.download_worker import download_worker
+from tick_vault.downloader import download_range
+from tick_vault.fetcher import RetryableError, fetch_with_retry
+from tick_vault.metadata import MetadataDB
 
 _base_path = Path.home() / ".test_database"
 _data_path = _base_path
@@ -377,6 +384,113 @@ class TestDukascopyConnector(unittest.TestCase):
             self.assertIn("Decoding 21 chunks for EURUSD", content)
             self.assertIn("Successfully loaded 1 ticks for EURUSD", content)
 
+            test_connector.clear_temporary_folder()
+
+    def test_download_worker_propagates_error_to_sink_without_queueing_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            test_connector = DukascopyConnector(data_path=Path(td), ssl_verify=True)
+            log_file = test_connector.data_path / "log" / "dukascopy.log"
+            chunk = TickChunk(
+                symbol="EURUSD",
+                time=datetime(2025, 7, 1, 0, 0, tzinfo=timezone.utc),
+                url="https://datafeed.dukascopy.com/datafeed/EURUSD/2025/06/01/00h_ticks.bi5",
+                filepath=Path(td) / "00h_ticks.bi5",
+            )
+
+            in_q_ref: list[asyncio.Queue] = []
+            out_q_ref: list[asyncio.Queue] = []
+
+            async def _run():
+                in_q: asyncio.Queue = asyncio.Queue()
+                out_q: asyncio.Queue = asyncio.Queue()
+                in_q_ref.append(in_q)
+                out_q_ref.append(out_q)
+                await in_q.put(chunk)
+                with patch(
+                    "tick_vault.download_worker.fetch_with_retry",
+                    side_effect=RuntimeError("503 exhausted"),
+                ):
+                    await download_worker(None, in_q, out_q)
+
+            with self.assertRaises(RuntimeError):
+                asyncio.run(_run())
+
+            self.assertEqual(len(out_q_ref), 1)
+            self.assertTrue(out_q_ref[0].empty())
+            content = log_file.read_text()
+            self.assertIn("ERROR", content)
+            self.assertIn("Aborting without recording failed chunk to metadata", content)
+            test_connector.clear_temporary_folder()
+
+    def test_fetch_with_retry_infinite_mode_escalates_and_respects_stop_event(self):
+        with tempfile.TemporaryDirectory() as td:
+            reload_config(
+                base_directory=Path(td),
+                fetch_infinite_retries=True,
+                fetch_max_retry_delay=120.0,
+            )
+            recorded_delays: list[float] = []
+
+            async def _fake_sleep(delay, stop_event, url):
+                recorded_delays.append(delay)
+
+            calls = {"n": 0}
+
+            async def _flaky_fetch(client, url):
+                calls["n"] += 1
+                if calls["n"] <= 3:
+                    raise RetryableError("Service temporarily unavailable (503) for URL")
+                return b"ok"
+
+            with (
+                patch("tick_vault.fetcher._fetch", side_effect=_flaky_fetch),
+                patch("tick_vault.fetcher._sleep_interruptible", side_effect=_fake_sleep),
+            ):
+                res = asyncio.run(fetch_with_retry(MagicMock(), "https://example.invalid/00h_ticks.bi5"))
+
+            self.assertEqual(res, b"ok")
+            self.assertEqual(recorded_delays, [30.0, 60.0, 120.0])
+
+            stop_ev = threading.Event()
+            stop_ev.set()
+            with self.assertRaises(RuntimeError):
+                asyncio.run(
+                    fetch_with_retry(
+                        MagicMock(),
+                        "https://example.invalid/00h_ticks.bi5",
+                        stop_event=stop_ev,
+                    )
+                )
+
+    def test_download_range_aborts_promptly_on_worker_error_without_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            test_connector = DukascopyConnector(data_path=Path(td), ssl_verify=True)
+            log_file = test_connector.data_path / "log" / "dukascopy.log"
+            reload_config(base_directory=Path(td), worker_per_proxy=1)
+
+            start = datetime(2025, 7, 1, 0, 0, tzinfo=timezone.utc)
+            end = datetime(2025, 7, 1, 2, 0, tzinfo=timezone.utc)
+
+            with patch(
+                "tick_vault.download_worker.fetch_with_retry",
+                side_effect=RuntimeError("503 service unavailable"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(
+                        asyncio.wait_for(
+                            download_range(symbol="EURUSD", start=start, end=end),
+                            timeout=5.0,
+                        )
+                    )
+
+            with MetadataDB() as db:
+                remaining = db.find_not_attempted_chunks("EURUSD", start, end)
+            self.assertEqual(len(remaining), 2)
+            content = log_file.read_text()
+            self.assertIn("ERROR", content)
+            self.assertIn(
+                "Aborting without recording failed chunk to metadata", content
+            )
             test_connector.clear_temporary_folder()
 
 

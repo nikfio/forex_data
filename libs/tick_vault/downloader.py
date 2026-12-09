@@ -98,7 +98,12 @@ async def download_range(
 
             # Create worker task
             task = asyncio.create_task(
-                download_worker(proxy, downloader_input_queue, downloader_output_queue)
+                download_worker(
+                    proxy,
+                    downloader_input_queue,
+                    downloader_output_queue,
+                    stop_event=stop_event,
+                )
             )
             download_tasks.append(task)
             worker_index += 1
@@ -143,16 +148,20 @@ async def download_range(
             # Propagate child errors
             [t.result() for t in all_tasks if t.done()]
 
-            # Get result from download workers (poll short window if stoppable)
-            if stop_event is not None:
-                try:
-                    chunk = await asyncio.wait_for(
-                        downloader_output_queue.get(), timeout=0.25
+            # Poll short window so worker errors surface immediately
+            try:
+                chunk = await asyncio.wait_for(
+                    downloader_output_queue.get(), timeout=0.5
+                )
+            except asyncio.TimeoutError:
+                [t.result() for t in all_tasks if t.done()]
+                workers_done = all(t.done() for t in download_tasks)
+                if workers_done and downloader_output_queue.empty():
+                    raise RuntimeError(
+                        f"All download workers exited prematurely for {symbol} "
+                        f"({completed}/{total_chunks} chunks completed)"
                     )
-                except asyncio.TimeoutError:
-                    continue
-            else:
-                chunk = await downloader_output_queue.get()
+                continue
 
             # Forward to metadata worker
             await metadata_queue.put(chunk)

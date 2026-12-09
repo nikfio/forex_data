@@ -7,7 +7,7 @@ import datetime
 from pathlib import Path
 import re
 import time
-from typing import List
+from typing import List, Optional
 import polars as pl
 import typer
 import yaml
@@ -359,6 +359,152 @@ def plot_data(
             raise typer.Exit(1)
         finally:
             manager.close()
+
+
+@app.command(name="audit-gaps")
+def audit_gaps(
+    ticker: Optional[List[str]] = typer.Option(
+        None,
+        "--ticker",
+        "-t",
+        help="Optional ticker filter (repeatable or comma-separated).",
+    ),
+    year: Optional[List[int]] = typer.Option(
+        None,
+        "--year",
+        "-y",
+        help="Optional year filter (repeatable).",
+    ),
+    recent_days: Optional[int] = typer.Option(
+        None,
+        "--recent-days",
+        help="Only audit windows within the last N days.",
+    ),
+    fix: bool = typer.Option(
+        False,
+        "--fix/--dry-run",
+        help="Patch detected gaps and re-reframe downstream timeframes.",
+    ),
+    source: str = typer.Option(
+        "auto",
+        "--source",
+        help="Repair source priority: auto (dukascopy -> ctrader), dukascopy, ctrader.",
+    ),
+    min_gap_minutes: int = typer.Option(
+        50,
+        "--min-gap-minutes",
+        help="Minimum open-market gap duration in minutes to flag.",
+    ),
+    verify_timeframes: bool = typer.Option(
+        True,
+        "--verify-timeframes/--skip-timeframes",
+        help="Also verify/repair downstream reframed timeframe parity.",
+    ),
+    recheck_unfillable: bool = typer.Option(
+        False,
+        "--recheck-unfillable",
+        help="Retry windows previously recorded as upstream-empty.",
+    ),
+    data_path: str = typer.Option(
+        DEFAULT_DATA_PATH,
+        "--data-path",
+        "-d",
+        help="Database root directory path.",
+    ),
+    config: str = typer.Option(
+        "",
+        "--config",
+        "-c",
+        help="YAML configuration file path or YAML string.",
+    ),
+    report_path: Optional[Path] = typer.Option(
+        None,
+        "--report-path",
+        help="Optional path to write JSON audit report.",
+    ),
+    secrets_file: Optional[Path] = typer.Option(
+        None,
+        "--secrets-file",
+        help="Path to 0600/0400 JSON file with broker credentials.",
+    ),
+):
+    """
+    Scan LocalDB across discovered tickers and years for data gaps/corruptions
+    and optionally patch and re-reframe them.
+    """
+    normalized_tickers: Optional[List[str]] = None
+    if ticker:
+        items: List[str] = []
+        for t_arg in ticker:
+            items.extend(
+                p.strip().upper() for p in str(t_arg).split(",") if p.strip()
+            )
+        normalized_tickers = items or None
+
+    init_kwargs = {"config": config}
+    if data_path:
+        init_kwargs["data_path"] = data_path
+
+    try:
+        manager = HistoricalManagerDB(**init_kwargs)
+    except Exception as exc:
+        typer.secho(
+            f"Failed to initialize HistoricalManagerDB: {exc}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    def _on_shutdown(sig_name: str) -> None:
+        typer.secho(
+            f"\nCaught {sig_name}; stopping gap audit cleanly...",
+            fg=typer.colors.YELLOW,
+        )
+        manager.request_stop()
+
+    try:
+        with graceful_shutdown_guard(on_shutdown=_on_shutdown):
+            summary = manager.audit_database_gaps(
+                tickers=normalized_tickers,
+                years=list(year) if year else None,
+                recent_days=recent_days,
+                fix=fix,
+                source=source,
+                min_gap_minutes=min_gap_minutes,
+                verify_timeframes=verify_timeframes,
+                recheck_unfillable=recheck_unfillable,
+                report_path=report_path,
+                secrets_file=secrets_file,
+            )
+    finally:
+        manager.close()
+
+    mode_lbl = "FIX" if fix else "DRY-RUN"
+    typer.secho(
+        f"[{mode_lbl}] Gap Audit Complete | tickers={summary.tickers_scanned} "
+        f"files={summary.files_scanned} corrupt={summary.corrupt_windows} "
+        f"missing={summary.missing_windows} tf_issues={summary.timeframe_issues} "
+        f"patched={summary.gaps_patched} unfillable={summary.gaps_unfillable} "
+        f"skipped={summary.gaps_skipped_known} errors={summary.gaps_errored} "
+        f"reframed={summary.timeframes_reframed}",
+        fg=typer.colors.GREEN if summary.gaps_errored == 0 else typer.colors.YELLOW,
+        bold=True,
+    )
+    for win in summary.windows:
+        status = win.get("status", "")
+        color = (
+            typer.colors.GREEN
+            if status == "patched"
+            else (typer.colors.RED if status == "error" else typer.colors.CYAN)
+        )
+        typer.secho(
+            f"  {win['ticker']} {win['year']} [{win['kind']}] "
+            f"{win['start']} -> {win['end']} "
+            f"status={status} src={win.get('source', '')} "
+            f"spliced={win.get('ticks_spliced', 0)} "
+            f"{win.get('detail', '')}",
+            fg=color,
+        )
 
 
 if __name__ == "__main__":

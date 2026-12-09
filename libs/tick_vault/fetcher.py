@@ -1,6 +1,7 @@
 """HTTP fetching module for Dukascopy data with comprehensive error handling."""
 
 import asyncio
+from typing import Any
 
 from httpx import (
     AsyncClient,
@@ -171,41 +172,82 @@ async def _fetch(client: AsyncClient, url: str) -> bytes | None:
         ) from e
 
 
-async def fetch_with_retry(client: AsyncClient, url: str) -> bytes | None:
+def _compute_retry_delay(
+    attempt_idx: int,
+    is_503: bool,
+    retry_after: int | None = None,
+) -> float:
+    """Return escalating backoff delay capped by fetch_max_retry_delay."""
+    base_delay = 30.0 if is_503 else float(CONFIG.fetch_base_retry_delay)
+    max_delay = float(getattr(CONFIG, "fetch_max_retry_delay", 1800.0))
+    exp_delay = min(max_delay, base_delay * (2 ** min(attempt_idx, 20)))
+    if retry_after is not None:
+        return min(max_delay, max(float(retry_after), exp_delay))
+    return exp_delay
+
+
+async def _sleep_interruptible(delay: float, stop_event: Any, url: str) -> None:
+    """Sleep ``delay`` seconds in 1s slices; abort if ``stop_event`` is set."""
+    sleep_rem = float(delay)
+    while sleep_rem > 0:
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError(f"Download aborted by stop_event while waiting on {url}")
+        await asyncio.sleep(min(1.0, sleep_rem))
+        sleep_rem -= 1.0
+
+
+async def fetch_with_retry(
+    client: AsyncClient,
+    url: str,
+    stop_event: Any = None,
+) -> bytes | None:
     """
-    Fetch data from a URL with automatic two-tier retry logic for transient failures.
+    Fetch URL content with retry handling for transient failures.
 
-    This function wraps _fetch() and implements a two-tier retry strategy:
-    1. **Fast retries** with exponential backoff for transient errors
-    2. **Cooldown retries** that wait a longer period (default 2 minutes)
-       before re-attempting the fast-retry sequence
-
-    Fatal errors (ForbiddenError) are raised immediately without retry.
-
-    Args:
-        client: An httpx AsyncClient instance for making HTTP requests
-        url: The URL to fetch data from
-
-    Returns:
-        bytes: The response content if successful (status 200 with data)
-        None: If the resource doesn't exist (status 404)
-
-    Raises:
-        ForbiddenError: When access is denied/blocked (401, 403, 451).
-            Raised immediately without retry.
-        RuntimeError: When all retry attempts (fast + cooldown) are exhausted,
-            or when any unexpected error occurs.
-
-    Retry behavior:
-        - Fast retries: Up to CONFIG.fetch_max_retry_attempts with exponential backoff
-        - Cooldown retries: Up to CONFIG.fetch_cooldown_retries cycles, each waiting
-          CONFIG.fetch_cooldown_delay seconds before re-attempting fast retries
-        - RateLimitError: Uses server's Retry-After header if available,
-          otherwise applies exponential backoff
-        - RetryableError: Applies exponential backoff with base delay from config
-        - Backoff formula: base_delay * (2 ** attempt)
+    When ``fetch_infinite_retries`` is True (or ``fetch_cooldown_retries < 0``),
+    transient errors (``503``, ``429``, ``5xx``, timeouts, network errors) retry
+    indefinitely with escalating intervals capped at ``fetch_max_retry_delay``
+    until data arrives or ``stop_event`` is set. Fatal errors raise immediately.
     """
     logger.debug(f"Fetching URL: {url}")
+
+    infinite_mode = bool(getattr(CONFIG, "fetch_infinite_retries", True)) or (
+        int(CONFIG.fetch_cooldown_retries) < 0
+    )
+
+    if infinite_mode:
+        attempt_idx = 0
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError(
+                    f"Download aborted by stop_event before fetching {url}"
+                )
+            try:
+                return await _fetch(client, url)
+            except RateLimitError as e:
+                is_503 = "503" in str(e)
+                delay = _compute_retry_delay(
+                    attempt_idx, is_503, retry_after=e.retry_after
+                )
+                real_date = get_real_date_str(url)
+                date_info = f" (real date: {real_date})" if real_date else ""
+                logger.warning(
+                    f"Rate limit hit (503={is_503}), waiting {delay:.1f}s "
+                    f"(infinite retry #{attempt_idx + 1}): {url}{date_info}"
+                )
+                await _sleep_interruptible(delay, stop_event, url)
+                attempt_idx += 1
+            except RetryableError as e:
+                is_503 = "503" in str(e)
+                delay = _compute_retry_delay(attempt_idx, is_503)
+                real_date = get_real_date_str(url)
+                date_info = f" (real date: {real_date})" if real_date else ""
+                logger.warning(
+                    f"Transient error (503={is_503}), waiting {delay:.1f}s "
+                    f"(infinite retry #{attempt_idx + 1}): {url}{date_info} - {e}"
+                )
+                await _sleep_interruptible(delay, stop_event, url)
+                attempt_idx += 1
 
     last_error: Exception | None = None
 
@@ -218,58 +260,44 @@ async def fetch_with_retry(client: AsyncClient, url: str) -> bytes | None:
                 f"waiting {CONFIG.fetch_cooldown_delay:.0f}s "
                 f"before retrying: {url}{date_info}"
             )
-            sleep_remaining = float(CONFIG.fetch_cooldown_delay)
-            while sleep_remaining > 0:
-                await asyncio.sleep(min(1.0, sleep_remaining))
-                sleep_remaining -= 1.0
+            await _sleep_interruptible(
+                float(CONFIG.fetch_cooldown_delay), stop_event, url
+            )
 
         for attempt in range(CONFIG.fetch_max_retry_attempts + 1):
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError(
+                    f"Download aborted by stop_event before fetching {url}"
+                )
             try:
                 return await _fetch(client, url)
 
             except RateLimitError as e:
                 last_error = e
                 if attempt == CONFIG.fetch_max_retry_attempts:
-                    break  # Exhausted fast retries, try cooldown
+                    break
 
-                # Use server-suggested delay or exponential backoff
-                # Enforce at least 30s delay if it's a 503-related rate limit
                 is_503 = "503" in str(e)
-                if e.retry_after:
-                    delay = float(max(e.retry_after, 30.0) if is_503 else e.retry_after)
-                else:
-                    base_delay = 30.0 if is_503 else CONFIG.fetch_base_retry_delay
-                    delay = base_delay * (2**attempt)
-
+                delay = _compute_retry_delay(attempt, is_503, retry_after=e.retry_after)
                 logger.info(
                     f"Rate limit hit (503={is_503}), retrying in {delay:.1f}s "
                     f"(attempt {attempt + 1}/{CONFIG.fetch_max_retry_attempts + 1})"
                 )
-                sleep_rem = float(delay)
-                while sleep_rem > 0:
-                    await asyncio.sleep(min(1.0, sleep_rem))
-                    sleep_rem -= 1.0
+                await _sleep_interruptible(delay, stop_event, url)
 
             except RetryableError as e:
                 last_error = e
                 if attempt == CONFIG.fetch_max_retry_attempts:
-                    break  # Exhausted fast retries, try cooldown
+                    break
 
-                # Exponential backoff, but if it is a 503 error,
-                # make the minimum delay 30 seconds
                 is_503 = "503" in str(e)
-                base_delay = 30.0 if is_503 else CONFIG.fetch_base_retry_delay
-                delay = base_delay * (2**attempt)
+                delay = _compute_retry_delay(attempt, is_503)
                 logger.info(
                     f"Retryable error (503={is_503}), backing off {delay:.1f}s "
                     f"(attempt {attempt + 1}/{CONFIG.fetch_max_retry_attempts + 1})"
                 )
-                sleep_rem = float(delay)
-                while sleep_rem > 0:
-                    await asyncio.sleep(min(1.0, sleep_rem))
-                    sleep_rem -= 1.0
+                await _sleep_interruptible(delay, stop_event, url)
 
-    # All retries (fast + cooldown) exhausted
     logger.error(
         f"All retries exhausted ({CONFIG.fetch_max_retry_attempts} fast retries × "
         f"{CONFIG.fetch_cooldown_retries + 1} cycles) for {url}"

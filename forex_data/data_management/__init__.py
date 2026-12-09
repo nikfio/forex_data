@@ -73,7 +73,10 @@ __all__ = [
     'resolve_chart_theme_palette',
     'RealtimeDashApp',
     'SupportedChartType',
-    'SUPPORTED_CHARTS_TYPE'
+    'SUPPORTED_CHARTS_TYPE',
+    'GapWindow',
+    'GapAuditSummary',
+    'audit_localdb_gaps',
 ]
 
 from . import common
@@ -147,6 +150,7 @@ from .remoteconnector import (
 )
 
 from .historicaldata import HistoricalManagerDB
+from .gap_auditor import GapWindow, GapAuditSummary, audit_localdb_gaps
 
 from .charts import (
     DataCharts,

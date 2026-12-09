@@ -76,7 +76,10 @@ from .data_management import (
     resolve_chart_theme_palette,
     RealtimeDashApp,
     SupportedChartType,
-    SUPPORTED_CHARTS_TYPE
+    SUPPORTED_CHARTS_TYPE,
+    GapWindow,
+    GapAuditSummary,
+    audit_localdb_gaps,
 )
 from .utils import (
     DownloadInterruptedError,
@@ -154,4 +157,7 @@ __all__ = [
     'SUPPORTED_CHARTS_TYPE',
     'DownloadInterruptedError',
     'graceful_shutdown_guard',
+    'GapWindow',
+    'GapAuditSummary',
+    'audit_localdb_gaps',
 ]

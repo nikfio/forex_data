@@ -85,6 +85,11 @@ from .remoteconnector import (
     DukascopyConnector,
     CTraderConnector
 )
+from .gap_auditor import (
+    GapAuditSummary,
+    GapWindow,
+    audit_localdb_gaps,
+)
 from ..utils.shutdown import DownloadInterruptedError
 
 __all__ = ['HistoricalManagerDB']
@@ -1751,3 +1756,53 @@ class HistoricalManagerDB:
                 )
 
         return True
+
+    def scan_database_gaps(
+        self,
+        tickers: Optional[List[str]] = None,
+        years: Optional[List[int]] = None,
+        recent_days: Optional[int] = None,
+        min_gap_minutes: int = 50,
+        verify_timeframes: bool = True,
+        report_path: Optional[Union[str, Path]] = None,
+    ) -> GapAuditSummary:
+        """Scan LocalDB across discovered tickers/years for corrupt rows, gaps, and TF sync issues."""
+        return self.audit_database_gaps(
+            tickers=tickers,
+            years=years,
+            recent_days=recent_days,
+            fix=False,
+            min_gap_minutes=min_gap_minutes,
+            verify_timeframes=verify_timeframes,
+            report_path=report_path,
+        )
+
+    def audit_database_gaps(
+        self,
+        tickers: Optional[List[str]] = None,
+        years: Optional[List[int]] = None,
+        recent_days: Optional[int] = None,
+        fix: bool = False,
+        source: str = "auto",
+        min_gap_minutes: int = 50,
+        verify_timeframes: bool = True,
+        recheck_unfillable: bool = False,
+        report_path: Optional[Union[str, Path]] = None,
+        secrets_file: Optional[Union[str, Path]] = None,
+    ) -> GapAuditSummary:
+        """Audit LocalDB for gaps/corruptions across discovered tickers/years and optionally patch them."""
+        rp = Path(report_path) if report_path else None
+        return audit_localdb_gaps(
+            manager=self,
+            tickers=tickers,
+            years=years,
+            recent_days=recent_days,
+            fix=fix,
+            source=source,
+            min_gap_minutes=min_gap_minutes,
+            verify_timeframes=verify_timeframes,
+            recheck_unfillable=recheck_unfillable,
+            stop_event=self._stop_event,
+            report_path=rp,
+            secrets_file=secrets_file,
+        )

@@ -130,11 +130,29 @@ class Config(BaseSettings):
 
     fetch_cooldown_retries: int = Field(
         default=3,
-        ge=0,
+        ge=-1,
         le=5,
         description=(
-            "Number of cooldown retry cycles after fast "
-            "retries exhausted (0-5)"
+            "Number of cooldown retry cycles after fast retries exhausted "
+            "(0-5, or -1 for infinite retries when fetch_infinite_retries=False)"
+        ),
+    )
+
+    fetch_infinite_retries: bool = Field(
+        default=True,
+        description=(
+            "Wait indefinitely with escalating exponential backoff on transient "
+            "errors (503, 429, timeouts, network) until data arrives or interrupted"
+        ),
+    )
+
+    fetch_max_retry_delay: float = Field(
+        default=1800.0,
+        gt=0.0,
+        le=86400.0,
+        description=(
+            "Maximum delay cap in seconds for escalating exponential backoff "
+            "(default: 1800s / 30m)"
         ),
     )
 
@@ -173,7 +191,7 @@ class Config(BaseSettings):
     )
 
     worker_queue_timeout: float = Field(
-        default=1800.0,
+        default=3600.0,
         gt=0,
         description="Timeout in seconds for worker queue operations",
     )

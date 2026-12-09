@@ -2,6 +2,7 @@
 
 import asyncio
 import random
+from typing import Any
 
 from httpx import AsyncClient
 
@@ -15,6 +16,7 @@ async def download_worker(
     proxy: str | None,
     input_queue: asyncio.Queue[TickChunk | None],
     output_queue: asyncio.Queue[TickChunk],
+    stop_event: Any = None,
 ) -> None:
     """
     Worker coroutine that downloads tick data chunks from a queue.
@@ -71,17 +73,20 @@ async def download_worker(
                 logger.debug("Download worker received stop signal")
                 break
 
-            # Fetch data with automatic retry logic
-            # Any ForbiddenError will be raised immediately to stop download.
-            # RuntimeError (exhausted retries/timeouts) is caught to proceed.
+            # Fetch data with automatic retry logic.
+            # Any error (ForbiddenError, RuntimeError, etc.) is logged loudly and raised
+            # immediately so failed hours are never recorded as no-data in metadata.
             try:
-                content = await fetch_with_retry(client, chunk.url)
-            except RuntimeError as e:
-                logger.error(
-                    f"Failed to download chunk {chunk.symbol} {chunk.time.isoformat()} "
-                    f"after all retries: {e}. Treating as no-data and proceeding."
+                content = await fetch_with_retry(
+                    client, chunk.url, stop_event=stop_event
                 )
-                content = None
+            except Exception as e:
+                logger.error(
+                    f"Failed to download chunk {chunk.symbol} "
+                    f"{chunk.time.isoformat()}: {e}. "
+                    "Aborting without recording failed chunk to metadata."
+                )
+                raise
 
             if content is not None:
                 # Data exists - save to disk
