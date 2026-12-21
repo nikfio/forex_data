@@ -19,6 +19,7 @@ from forex_data import (
 )
 from forex_data.data_management.charts import DataCharts
 from forex_data.data_management.common import POLARS_DURATION_PATTERN_STR
+from cli.macro_cli import app as macro_app
 
 # Minimum timeframe duration supported by CLI (1 minute = 60 seconds)
 MIN_CLI_TIMEFRAME_SECONDS = 60
@@ -93,6 +94,7 @@ app = typer.Typer(
     help="CLI tool to manage and aggregate Forex historical market data.",
     no_args_is_help=True
 )
+app.add_typer(macro_app, name="macro")
 
 
 @app.command(name="generate-database")

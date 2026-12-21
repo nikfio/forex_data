@@ -77,6 +77,10 @@ __all__ = [
     'GapWindow',
     'GapAuditSummary',
     'audit_localdb_gaps',
+    'MacroManagerDB',
+    'MacroSeriesSpec',
+    'MACRO_SERIES_SPECS',
+    'MACRO_FEATURE_NAMES',
 ]
 
 from . import common
@@ -151,6 +155,12 @@ from .remoteconnector import (
 
 from .historicaldata import HistoricalManagerDB
 from .gap_auditor import GapWindow, GapAuditSummary, audit_localdb_gaps
+from .macro import (
+    MacroManagerDB,
+    MacroSeriesSpec,
+    MACRO_SERIES_SPECS,
+    MACRO_FEATURE_NAMES,
+)
 
 from .charts import (
     DataCharts,

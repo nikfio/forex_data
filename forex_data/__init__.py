@@ -80,6 +80,10 @@ from .data_management import (
     GapWindow,
     GapAuditSummary,
     audit_localdb_gaps,
+    MacroManagerDB,
+    MacroSeriesSpec,
+    MACRO_SERIES_SPECS,
+    MACRO_FEATURE_NAMES,
 )
 from .utils import (
     DownloadInterruptedError,
@@ -160,4 +164,8 @@ __all__ = [
     'GapWindow',
     'GapAuditSummary',
     'audit_localdb_gaps',
+    'MacroManagerDB',
+    'MacroSeriesSpec',
+    'MACRO_SERIES_SPECS',
+    'MACRO_FEATURE_NAMES',
 ]

@@ -172,9 +172,12 @@ class DatabaseConnector:
         local_files = []
         local_files_name = []
 
-        # list for all data filetypes supported
-        local_files = [file for file in list(self.data_path.rglob(f'*'))
-                       if search(self.data_type + '$', file.suffix)]
+        # list for all data filetypes supported (excluding LocalDB/macro/)
+        local_files = [
+            file for file in list(self.data_path.rglob('*'))
+            if search(self.data_type + '$', file.suffix)
+            and file.relative_to(self.data_path).parts[0].lower() != 'macro'
+        ]
 
         local_files_name = [file.name for file in local_files]
 
@@ -560,7 +563,9 @@ class DatabaseConnector:
         # with extension matching either one of the supported data types
         data_files = [
             file for file in self.data_path.rglob('*')
-            if file.is_file() and any(
+            if file.is_file()
+            and file.relative_to(self.data_path).parts[0].lower() != 'macro'
+            and any(
                 search(suffix, file.suffix, IGNORECASE)
                 for suffix in SUPPORTED_DATA_FILES
             )
