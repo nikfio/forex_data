@@ -235,6 +235,8 @@ class DatabaseConnector:
         for filename in local_files_name:
 
             items = self._get_file_items(filename)
+            if not items or len(items) <= DATA_KEY.TICKER_INDEX:
+                continue
             tickers_list.append(items[DATA_KEY.TICKER_INDEX])
 
         return list_remove_duplicates(tickers_list)
