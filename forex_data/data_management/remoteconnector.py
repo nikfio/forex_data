@@ -1509,6 +1509,13 @@ class DukascopyConnector(RemoteConnector):
 
             try:
                 loop.run_until_complete(download_range(**dl_kwargs))
+            except (TimeoutError, asyncio.TimeoutError):
+                logger.bind(target='dukascopy').warning(
+                    f"Dukascopy download_range timed out for {ticker_upper} {year}-{month_num:02d} "
+                    "(Dukascopy CDN unavailable/503); skipping month."
+                )
+                empty_df = PolarsDataFrame(schema=POLARS_DTYPE_DICT.TIME_TICK_DTYPE)
+                return empty_df.lazy() if engine == 'polars_lazy' else empty_df
             except Exception as dl_err:
                 logger.bind(target='dukascopy').error(
                     f"Dukascopy download_range failed for {ticker_upper} {year}-{month_num:02d}: {dl_err}"
